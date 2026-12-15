@@ -196,7 +196,12 @@ async function loadRuns() {
 }
 
 async function load() {
-  state.data = await fetch(base() + "index.json", { cache: "no-store" }).then(r => r.json());
+  const res = await fetch(base() + "index.json", { cache: "no-store" });
+  if (!res.ok) {
+    $("#list").innerHTML = `<div class="empty">Run ${esc(state.run)} not found.</div>`;
+    return;
+  }
+  state.data = await res.json();
   render();
 }
 

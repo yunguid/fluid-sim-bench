@@ -1,0 +1,27 @@
+[project]
+name = "fluid-sim-bench"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["bench", "tests"]
+extend-exclude = ["archive", "third_party", "build", "results"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "SIM", "UP", "BLE", "PLW1510", "EXE", "FURB", "S110"]
+
+[tool.ty.src]
+include = ["bench", "tests"]
+exclude = ["archive", "third_party", "build", "results"]
+
+[[tool.ty.overrides]]
+include = ["bench/sandbox/**"]
+
+[tool.ty.overrides.rules]
+# websockets and Pillow are installed inside the Arch Linux sandbox image (bench/sandbox/Dockerfile).
+import-not-found = "ignore"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

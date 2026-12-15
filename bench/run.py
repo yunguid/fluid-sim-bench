@@ -16,8 +16,28 @@ Every stage is resumable. Rerunning the same --run continues unfinished jobs
 and retries infrastructure failures. Results go to results/<run>/<model>/t<n>/.
 Only the Python standard library is used.
 """
-import argparse, base64, concurrent.futures as cf, datetime, hashlib, json, os, re
-import signal, subprocess, sys, threading, time, traceback, urllib.error, urllib.request
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures as cf
+import datetime
+import hashlib
+import http.client
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH = os.path.join(ROOT, "bench")
@@ -25,59 +45,253 @@ KEYS = os.path.expanduser("~/.config/fluid-bench/keys.env")
 IMAGE = "fluid-bench-sandbox"
 
 # Rules (bench/RULES.md). There is deliberately no limit on generation time.
-API_IDLE_SECONDS = 900        # silence on an API stream before it counts as stalled
-LOCAL_IDLE_SECONDS = 1800     # the same for a local model (large models load slowly)
-LOCAL_NUM_CTX = 65536     # local context window: fits the model and its cache on the 4090 (RULES.md)
-INFRA_RETRIES = 5             # attempts after an infrastructure failure
+API_IDLE_SECONDS = 900  # silence on an API stream before it counts as stalled
+LOCAL_IDLE_SECONDS = 1800  # the same for a local model (large models load slowly)
+LOCAL_NUM_CTX = 65536  # local context window: fits the model and its cache on the 4090 (RULES.md)
+INFRA_RETRIES = 5  # attempts after an infrastructure failure
 INFRA_BACKOFF = [30, 60, 120, 240, 480]
+
+_INDEX_LOCK = threading.Lock()
+
+JOB_ERRORS = (
+    OSError,
+    urllib.error.URLError,
+    http.client.HTTPException,
+    json.JSONDecodeError,
+    KeyError,
+    IndexError,
+    TypeError,
+    ValueError,
+    RuntimeError,
+    subprocess.SubprocessError,
+)
 
 
 # ---------------------------------------------------------------- helpers
 
-def load_keys():
+
+def load_keys() -> None:
     if os.path.exists(KEYS):
-        for line in open(KEYS):
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
+        with open(KEYS, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    os.environ.setdefault(k.strip(), v.strip())
 
 
-def sha256(path):
-    return hashlib.sha256(open(path, "rb").read()).hexdigest()[:16]
+def sha256(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()[:16]
 
 
-def build_prompt():
-    tpl = open(os.path.join(BENCH, "prompt.md")).read()
-    skel = open(os.path.join(BENCH, "sdk", "skeleton.cpp")).read().rstrip()
+def build_prompt() -> str:
+    with open(os.path.join(BENCH, "prompt.md"), encoding="utf-8") as f:
+        tpl = f.read()
+    with open(os.path.join(BENCH, "sdk", "skeleton.cpp"), encoding="utf-8") as f:
+        skel = f.read().rstrip()
     return tpl.replace("{{SKELETON}}", skel)
 
 
-def write_json(path, obj):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(obj, f, indent=2)
-    os.replace(tmp, path)
-
-
-def read_json(path, default=None):
+def write_json(path: str, obj: object) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.",
+        suffix=".tmp",
+        dir=parent,
+    )
     try:
-        return json.load(open(path))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, allow_nan=False)
+            f.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def read_json(path: str, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
     except (OSError, ValueError):
         return default
 
 
-def http_json(url, body, headers, timeout):
-    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
-                                 headers={"Content-Type": "application/json", **headers})
+def http_json(url: str, body: dict, headers: dict, timeout: int) -> dict:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json", **headers},
+    )
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
 
 
-def extract_code(text):
-    blocks = re.findall(r"```(?:cpp|c\+\+|cc|cxx|C\+\+)?[ \t]*\n(.*?)```", text, re.S)
-    blocks = [b for b in blocks if "sokol_main" in b or "#include" in b] or blocks
-    return max(blocks, key=len) if blocks else None
+_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,})([^\n`]*)$")
+_CPP_LANGS = {"cpp", "c++", "cc", "cxx"}
+
+
+def extract_code(text: str) -> str | None:
+    normalized = text.replace("\r\n", "\n")
+    blocks: list[tuple[str, str]] = []
+    in_fence = False
+    fence_len = 0
+    fence_lang = ""
+    buf: list[str] = []
+
+    for line in normalized.splitlines(keepends=True):
+        raw = line.rstrip("\n")
+        if not in_fence:
+            m = _FENCE_OPEN_RE.match(raw)
+            if m:
+                in_fence = True
+                fence_len = len(m.group(1))
+                info = m.group(2).strip()
+                fence_lang = info.split()[0].lower() if info else ""
+                buf = []
+        else:
+            if re.match(rf"^[ \t]{{0,3}}`{{{fence_len},}}[ \t]*$", raw):
+                blocks.append((fence_lang, "".join(buf)))
+                in_fence = False
+                fence_len = 0
+                fence_lang = ""
+                buf = []
+            else:
+                buf.append(line)
+
+    cpp_blocks = [code for lang, code in blocks if lang in _CPP_LANGS and code.strip()]
+    bare_blocks = [code for lang, code in blocks if lang == "" and code.strip()]
+    candidates = cpp_blocks or bare_blocks
+    if not candidates:
+        return None
+    preferred = [b for b in candidates if "sokol_main" in b or "#include" in b]
+    return max(preferred or candidates, key=len)
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def validate_models_config(cfg: object) -> list[str]:
+    if not isinstance(cfg, dict):
+        return ["config must be a JSON object"]
+    errors: list[str] = []
+    providers = cfg.get("providers")
+    models = cfg.get("models")
+    if not isinstance(providers, dict) or not providers:
+        errors.append("providers must be a non-empty object")
+        return errors
+    for pname, p in providers.items():
+        if not isinstance(p, dict):
+            errors.append(f"provider {pname!r} must be an object")
+            continue
+        kind = p.get("kind")
+        if kind not in ("openai", "ollama"):
+            errors.append(f"provider {pname!r} has invalid kind {kind!r}")
+        if kind in ("openai", "anthropic"):
+            key_env = p.get("key_env")
+            if not isinstance(key_env, str) or not key_env:
+                errors.append(f"provider {pname!r} missing non-empty key_env")
+        if not isinstance(p.get("base_url"), str) or not p["base_url"].startswith(("http://", "https://")):
+            errors.append(f"provider {pname!r} has invalid base_url")
+        conc = p.get("concurrency", 1)
+        if not _is_int(conc) or conc < 1:
+            errors.append(f"provider {pname!r} has invalid concurrency {conc!r}")
+    if not isinstance(models, list) or not models:
+        errors.append("models must be a non-empty list")
+        return errors
+    seen_slugs: set[str] = set()
+    for idx, m in enumerate(models):
+        if not isinstance(m, dict):
+            errors.append(f"models[{idx}] must be an object")
+            continue
+        slug = m.get("slug")
+        if not isinstance(slug, str) or not slug:
+            errors.append(f"models[{idx}] missing non-empty slug")
+        elif slug in seen_slugs:
+            errors.append(f"duplicate model slug {slug!r}")
+        else:
+            seen_slugs.add(slug)
+        if m.get("provider") not in providers:
+            errors.append(f"model {slug!r} references unknown provider {m.get('provider')!r}")
+        if not isinstance(m.get("model"), str) or not m["model"]:
+            errors.append(f"model {slug!r} missing model id")
+        if "max_tokens" in m and m["max_tokens"] is not None and (not _is_int(m["max_tokens"]) or m["max_tokens"] < 1):
+            errors.append(f"model {slug!r} has invalid max_tokens {m['max_tokens']!r}")
+    return errors
+
+
+def validate_index_payload(payload: object) -> list[str]:
+    if not isinstance(payload, dict):
+        return ["index payload must be a JSON object"]
+    errors: list[str] = []
+    for key in ("run", "updated", "prompt", "entries"):
+        if key not in payload:
+            errors.append(f"index payload missing {key!r}")
+    if not isinstance(payload.get("run"), str) or not payload["run"]:
+        errors.append("index.run must be a non-empty string")
+    if not isinstance(payload.get("updated"), str) or not payload["updated"]:
+        errors.append("index.updated must be a non-empty string")
+    if "prompt" in payload and not isinstance(payload.get("prompt"), str):
+        errors.append("index.prompt must be a string")
+    entries = payload.get("entries")
+    if not isinstance(entries, list):
+        errors.append("index.entries must be a list")
+        return errors
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            errors.append(f"entries[{idx}] must be an object")
+            continue
+        for req_str in ("slug", "model", "provider", "dir"):
+            val = entry.get(req_str)
+            if not isinstance(val, str) or not val:
+                errors.append(f"entries[{idx}] missing non-empty string {req_str!r}")
+        trial = entry.get("trial")
+        if not _is_int(trial) or trial < 0:
+            errors.append(f"entries[{idx}] invalid trial {trial!r}")
+        for float_key in (
+            "cost",
+            "gen_seconds",
+            "build_seconds",
+            "tokens_per_s",
+            "ttft_seconds",
+            "startup_seconds",
+            "fps_software",
+            "change_without_input",
+            "change_with_input",
+        ):
+            if float_key in entry and entry[float_key] is not None and not _is_finite_number(entry[float_key]):
+                errors.append(f"entries[{idx}].{float_key} must be a finite number")
+        for int_key in (
+            "lines",
+            "turns",
+            "repair_rounds",
+            "fixed_in",
+            "wasm_bytes",
+            "prompt_tokens",
+            "completion_tokens",
+            "reasoning_tokens",
+            "build_errors",
+            "build_warnings",
+            "console_errors",
+            "validation_errors",
+            "shader_errors",
+            "exit_code",
+        ):
+            if int_key in entry and entry[int_key] is not None and not _is_int(entry[int_key]):
+                errors.append(f"entries[{idx}].{int_key} must be an integer")
+        for bool_key in ("build_ok", "run_ok", "first_try_ok"):
+            if bool_key in entry and entry[bool_key] is not None and not isinstance(entry[bool_key], bool):
+                errors.append(f"entries[{idx}].{bool_key} must be a boolean")
+    return errors
 
 
 class InfraError(Exception):
@@ -86,45 +300,96 @@ class InfraError(Exception):
 
 # ---------------------------------------------------------------- jobs
 
-class Job:
-    def __init__(self, model, provider, trial, run_dir):
-        self.model, self.provider, self.trial = model, provider, trial
-        self.slug = model["slug"]
-        self.dir = os.path.join(run_dir, self.slug, f"t{trial}")
+
+class TrialBase:
+    """Shared filesystem & thread-safe metadata storage for Job and Round."""
+
+    model: dict
+    provider: dict
+    trial: int
+    slug: str
+    dir: str
+    meta_path: str
+    meta: dict
+    state: str
+    progress: int
+
+    def _init_trial_store(self, trial_dir: str, updates: dict) -> None:
+        self.dir = trial_dir
         os.makedirs(self.dir, exist_ok=True)
+        self._lock = threading.Lock()
+        self._save_lock = threading.Lock()
         self.meta_path = os.path.join(self.dir, "meta.json")
         self.meta = read_json(self.meta_path, {}) or {}
-        self.meta.update({"slug": self.slug, "model": model["model"], "provider": model["provider"],
-                          "trial": trial, "pin": model.get("pin"),
-                          "effort": model.get("effort") or model.get("think")
-                          or (f"model default ({model['effort_default']})" if model.get("effort_default") else None)})
-        self.state = "queued"
-        self.progress = 0          # characters streamed so far
+        self.meta.update(updates)
 
-    def save(self):
-        write_json(self.meta_path, self.meta)
+    def update_meta(self, values: dict) -> None:
+        with self._lock:
+            self.meta.update(values)
 
-    def path(self, name):
+    def pop_meta(self, *keys: str) -> None:
+        with self._lock:
+            for k in keys:
+                self.meta.pop(k, None)
+
+    def snapshot_meta(self) -> dict:
+        with self._lock:
+            return dict(self.meta)
+
+    def save(self) -> None:
+        with self._save_lock:
+            write_json(self.meta_path, self.snapshot_meta())
+
+    def path(self, name: str) -> str:
         return os.path.join(self.dir, name)
+
+
+class Job(TrialBase):
+    def __init__(self, model: dict, provider: dict, trial: int, run_dir: str):
+        self.model, self.provider, self.trial = model, provider, trial
+        self.slug = model["slug"]
+        effort = (
+            model.get("effort")
+            or model.get("think")
+            or (f"model default ({model['effort_default']})" if model.get("effort_default") else None)
+        )
+        self._init_trial_store(
+            os.path.join(run_dir, self.slug, f"t{trial}"),
+            {
+                "slug": self.slug,
+                "model": model["model"],
+                "provider": model["provider"],
+                "trial": trial,
+                "pin": model.get("pin"),
+                "effort": effort,
+            },
+        )
+        self.state = "queued"
+        self.progress = 0  # characters streamed so far
 
 
 # ---------------------------------------------------------------- generation
 
-def stream_lines(url, body, headers, idle):
-    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
-                                 headers={"Content-Type": "application/json", **headers})
+
+def stream_lines(url: str, body: dict, headers: dict, idle: int):
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json", **headers},
+    )
     try:
-        with urllib.request.urlopen(req, timeout=idle) as r:   # timeout applies to each read
+        with urllib.request.urlopen(req, timeout=idle) as r:  # timeout applies to each read
             for raw in r:
                 yield raw.decode("utf-8", "replace").strip()
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")[:500]
-        raise InfraError(f"HTTP {e.code}: {detail}")
+        raise InfraError(f"HTTP {e.code}: {detail}") from e
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
-        raise InfraError(f"{type(e).__name__}: {e}")
+        raise InfraError(f"{type(e).__name__}: {e}") from e
 
 
-def merge_details(acc, items):
+def merge_details(acc: dict, items: list | None) -> None:
     """Merge streamed reasoning_details fragments by index, as OpenRouter sends them."""
     for it in items or []:
         i = it.get("index", len(acc))
@@ -136,12 +401,12 @@ def merge_details(acc, items):
                 cur[k] = v
 
 
-def stream_openai(job, url, body, headers):
+def stream_openai(job: TrialBase, url: str, body: dict, headers: dict):
     text, reasoning, info, t0 = [], [], {}, time.time()
-    details = {}
+    details: dict = {}
     for line in stream_lines(url, dict(body, stream=True), headers, API_IDLE_SECONDS):
         if not line.startswith("data:"):
-            continue                       # keep-alive comments and blank lines
+            continue  # keep-alive comments and blank lines
         data = line[5:].strip()
         if data == "[DONE]":
             break
@@ -173,7 +438,7 @@ def stream_openai(job, url, body, headers):
     return "".join(text), "".join(reasoning), info
 
 
-def stream_ollama(job, url, body):
+def stream_ollama(job: TrialBase, url: str, body: dict):
     text, reasoning, final, t0, ttft = [], [], {}, time.time(), None
     for line in stream_lines(url, dict(body, stream=True), {}, LOCAL_IDLE_SECONDS):
         if not line:
@@ -198,10 +463,10 @@ def stream_ollama(job, url, body):
 
 
 _ollama_lock = threading.Lock()
-_ollama_loaded = None
+_ollama_loaded: str | None = None
 
 
-def ollama_prepare(base_url, model):
+def ollama_prepare(base_url: str, model: str) -> int:
     """Load the model and read its full context window before timing starts."""
     global _ollama_loaded
     with _ollama_lock:
@@ -209,18 +474,22 @@ def ollama_prepare(base_url, model):
         ctx = max([int(v) for k, v in info.items() if k.endswith(".context_length")] or [131072])
         ctx = min(ctx, LOCAL_NUM_CTX)
         if _ollama_loaded != model:
-            http_json(base_url + "/api/generate", {"model": model, "keep_alive": "60m",
-                                                   "options": {"num_ctx": ctx}}, {}, timeout=LOCAL_IDLE_SECONDS)
+            http_json(
+                base_url + "/api/generate",
+                {"model": model, "keep_alive": "60m", "options": {"num_ctx": ctx}},
+                {},
+                timeout=LOCAL_IDLE_SECONDS,
+            )
             _ollama_loaded = model
         return ctx
 
 
-def request_turn(job, messages):
+def request_turn(job: TrialBase, messages: list[dict]) -> dict:
     """One response. Returns a dict: text, reasoning, finish, usage numbers, and the
     assistant message to send back if the conversation must continue."""
     p, m = job.provider, job.model
     if p["kind"] == "openai":
-        body = {"model": m["model"], "messages": messages, "usage": {"include": True}}
+        body: dict = {"model": m["model"], "messages": messages, "usage": {"include": True}}
         if m.get("max_tokens"):
             body["max_tokens"] = m["max_tokens"]
         if m.get("effort"):
@@ -230,43 +499,65 @@ def request_turn(job, messages):
         hdr = {"Authorization": "Bearer " + os.environ[p["key_env"]], "X-Title": "fluid-sim-bench"}
         text, reasoning, info = stream_openai(job, p["base_url"] + "/chat/completions", body, hdr)
         u = info.get("usage") or {}
-        back = {"role": "assistant", "content": text}
+        back: dict = {"role": "assistant", "content": text}
         if info.get("reasoning_details"):
             back["reasoning_details"] = info["reasoning_details"]
-        return {"text": text, "reasoning": reasoning, "finish": info.get("finish_reason"), "back": back,
-                "prompt_tokens": u.get("prompt_tokens"), "completion_tokens": u.get("completion_tokens"),
-                "reasoning_tokens": (u.get("completion_tokens_details") or {}).get("reasoning_tokens"),
-                "cost": u.get("cost") or 0, "served_by": info.get("provider"), "ttft": info.get("ttft"),
-                "max_tokens": body.get("max_tokens")}
+        return {
+            "text": text,
+            "reasoning": reasoning,
+            "finish": info.get("finish_reason"),
+            "back": back,
+            "prompt_tokens": u.get("prompt_tokens"),
+            "completion_tokens": u.get("completion_tokens"),
+            "reasoning_tokens": (u.get("completion_tokens_details") or {}).get("reasoning_tokens"),
+            "cost": u.get("cost") or 0,
+            "served_by": info.get("provider"),
+            "ttft": info.get("ttft"),
+            "max_tokens": body.get("max_tokens"),
+        }
     ctx = ollama_prepare(p["base_url"], m["model"])
-    body = {"model": m["model"], "messages": messages, "keep_alive": "60m",
-            "options": {"num_ctx": ctx, "num_predict": -1}}
-    if m.get("think") is not None and job.meta.get("effort") is not None:   # None: no thinking mode
+    body = {
+        "model": m["model"],
+        "messages": messages,
+        "keep_alive": "60m",
+        "options": {"num_ctx": ctx, "num_predict": -1},
+    }
+    if m.get("think") is not None and job.snapshot_meta().get("effort") is not None:  # None: no thinking mode
         body["think"] = m["think"]
     try:
         text, reasoning, r = stream_ollama(job, p["base_url"] + "/api/chat", body)
     except InfraError as e:
         if "does not support thinking" not in str(e):
             raise
-        body.pop("think", None)                    # the model has no thinking mode
-        job.meta["effort"] = None
+        body.pop("think", None)  # the model has no thinking mode
+        job.update_meta({"effort": None})
         text, reasoning, r = stream_ollama(job, p["base_url"] + "/api/chat", body)
     back = {"role": "assistant", "content": text}
     if reasoning:
         back["thinking"] = reasoning
-    return {"text": text, "reasoning": reasoning, "finish": r.get("done_reason"), "back": back,
-            "prompt_tokens": r.get("prompt_eval_count"), "completion_tokens": r.get("eval_count"),
-            "cost": 0.0, "num_ctx": ctx, "ttft": r.get("ttft"),
-            "tokens_per_s": round(r["eval_count"] / (r["eval_duration"] / 1e9), 1) if r.get("eval_duration") else None}
+    return {
+        "text": text,
+        "reasoning": reasoning,
+        "finish": r.get("done_reason"),
+        "back": back,
+        "prompt_tokens": r.get("prompt_eval_count"),
+        "completion_tokens": r.get("eval_count"),
+        "cost": 0.0,
+        "num_ctx": ctx,
+        "ttft": r.get("ttft"),
+        "tokens_per_s": round(r["eval_count"] / (r["eval_duration"] / 1e9), 1) if r.get("eval_duration") else None,
+    }
 
 
-CONTINUE = ("You reached the output limit of a single response. Continue exactly where you stopped. "
-            "Do not repeat anything you already wrote. If you stopped inside the code block, continue "
-            "the code from the exact character where it ended, without opening a new code block.")
-NO_PROGRESS_TURNS = 3   # continuations in a row with no new output at all -> stuck
+CONTINUE = (
+    "You reached the output limit of a single response. Continue exactly where you stopped. "
+    "Do not repeat anything you already wrote. If you stopped inside the code block, continue "
+    "the code from the exact character where it ended, without opening a new code block."
+)
+NO_PROGRESS_TURNS = 3  # continuations in a row with no new output at all -> stuck
 
 
-def stitch(parts):
+def stitch(parts: list[str]) -> str:
     """Join a continued answer. Drop a fence a continuation reopened mid-code."""
     out = parts[0] if parts else ""
     for nxt in parts[1:]:
@@ -277,7 +568,7 @@ def stitch(parts):
     return out
 
 
-def generate(job, prompt, messages=None):
+def generate(job: TrialBase, prompt: str, messages: list[dict] | None = None) -> str:
     """Returns "ok", "failed" (the model's answer is unusable) or "infra-error".
 
     There is no length limit: when a response stops at the output limit, the
@@ -286,8 +577,7 @@ def generate(job, prompt, messages=None):
     if os.path.exists(job.path("main.cpp")):
         return "ok"
     job.state = "generating"
-    for k in ("stage", "error", "exit_code", "run_ok", "build_ok", "infra_attempts", "turns"):
-        job.meta.pop(k, None)
+    job.pop_meta("stage", "error", "exit_code", "run_ok", "build_ok", "infra_attempts", "turns")
     messages = list(messages or [{"role": "user", "content": prompt}])
     texts, reasonings, turns = [], [], []
     no_progress = 0
@@ -302,84 +592,153 @@ def generate(job, prompt, messages=None):
                 break
             except InfraError as e:
                 attempts.append(str(e)[:300])
-                job.meta["infra_attempts"] = attempts
+                job.update_meta({"infra_attempts": attempts})
                 job.save()
                 job.state = f"retry {attempt + 1}"
                 time.sleep(INFRA_BACKOFF[attempt])
         else:
-            job.meta.update({"stage": "generate", "error": attempts[-1]})
+            job.update_meta({"stage": "generate", "error": attempts[-1]})
             return "infra-error"
         job.state = "generating"
-        texts.append(r["text"]); reasonings.append(r["reasoning"])
-        turns.append({k: r.get(k) for k in ("finish", "seconds", "ttft", "prompt_tokens", "completion_tokens",
-                                             "reasoning_tokens", "cost", "served_by", "tokens_per_s")})
-        tot = lambda k: sum(t.get(k) or 0 for t in turns)
-        job.meta.update({"turns": len(turns), "turn_log": turns, "cost": tot("cost"),
-                         "prompt_tokens": tot("prompt_tokens"), "completion_tokens": tot("completion_tokens"),
-                         "reasoning_tokens": tot("reasoning_tokens") or None, "finish_reason": r["finish"],
-                         "ttft_seconds": turns[0].get("ttft"), "served_by": r.get("served_by"),
-                         "max_tokens": r.get("max_tokens"), "num_ctx": r.get("num_ctx"),
-                         "tokens_per_s": r.get("tokens_per_s"), "gen_seconds": round(time.time() - t_start, 1)})
+        texts.append(r["text"])
+        reasonings.append(r["reasoning"])
+        turns.append(
+            {
+                k: r.get(k)
+                for k in (
+                    "finish",
+                    "seconds",
+                    "ttft",
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "reasoning_tokens",
+                    "cost",
+                    "served_by",
+                    "tokens_per_s",
+                )
+            }
+        )
+
+        def tot(k: str) -> float:
+            return sum(t.get(k) or 0 for t in turns)
+
+        job.update_meta(
+            {
+                "turns": len(turns),
+                "turn_log": turns,
+                "cost": tot("cost"),
+                "prompt_tokens": tot("prompt_tokens"),
+                "completion_tokens": tot("completion_tokens"),
+                "reasoning_tokens": tot("reasoning_tokens") or None,
+                "finish_reason": r["finish"],
+                "ttft_seconds": turns[0].get("ttft"),
+                "served_by": r.get("served_by"),
+                "max_tokens": r.get("max_tokens"),
+                "num_ctx": r.get("num_ctx"),
+                "tokens_per_s": r.get("tokens_per_s"),
+                "gen_seconds": round(time.time() - t_start, 1),
+            }
+        )
         job.save()
         if r["finish"] not in ("length", "max_tokens"):
-            break                                   # the model finished on its own
-        no_progress = no_progress + 1 if not (r["text"].strip() or r["reasoning"].strip()) and r["completion_tokens"] in (0, None) else 0
+            break  # the model finished on its own
+        empty_turn = not (r["text"].strip() or r["reasoning"].strip()) and r["completion_tokens"] in (0, None)
+        no_progress = no_progress + 1 if empty_turn else 0
         if no_progress >= NO_PROGRESS_TURNS:
-            job.meta.update({"stage": "generate", "error": f"stuck: {no_progress} continuations produced nothing"})
+            job.update_meta({"stage": "generate", "error": f"stuck: {no_progress} continuations produced nothing"})
             break
         messages += [r["back"], {"role": "user", "content": CONTINUE}]
 
     text, reasoning = stitch(texts), "\n\n---- continued ----\n\n".join(x for x in reasonings if x)
-    open(job.path("response.md"), "w").write(text)
+    with open(job.path("response.md"), "w", encoding="utf-8") as f:
+        f.write(text)
     if reasoning:
-        open(job.path("reasoning.md"), "w").write(reasoning)
-    if job.meta.get("error"):
+        with open(job.path("reasoning.md"), "w", encoding="utf-8") as f:
+            f.write(reasoning)
+    if job.snapshot_meta().get("error"):
         return "failed"
     code = extract_code(text)
     if not code:
-        job.meta.update({"stage": "generate",
-                         "error": "empty response" if not text.strip() else "no C++ code block in the response"})
+        job.update_meta(
+            {
+                "stage": "generate",
+                "error": "empty response" if not text.strip() else "no C++ code block in the response",
+            }
+        )
         return "failed"
-    open(job.path("main.cpp"), "w").write(code)
-    job.meta["lines"] = code.count("\n") + 1
+    with open(job.path("main.cpp"), "w", encoding="utf-8") as f:
+        f.write(code)
+    job.update_meta({"lines": code.count("\n") + 1})
     return "ok"
 
 
 # ---------------------------------------------------------------- sandbox
 
-def sandbox(job_dir, stage, timeout, writable_build=False):
-    cmd = ["docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL",
-           "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,size=1g",
-           "--pids-limit", "1024", "--memory", "8g", "--cpus", "8", "--user", "1000:1000",
-           "-v", f"{ROOT}/third_party:/repo/third_party:ro",
-           "-v", f"{ROOT}/bench:/repo/bench:ro",
-           "-v", f"{ROOT}/build:/repo/build:{'rw' if writable_build else 'ro'}"]
+
+def sandbox(job_dir: str | None, stage: str, timeout: int, writable_build: bool = False) -> subprocess.CompletedProcess:
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,size=1g",
+        "--pids-limit",
+        "1024",
+        "--memory",
+        "8g",
+        "--cpus",
+        "8",
+        "--user",
+        "1000:1000",
+        "-v",
+        f"{ROOT}/third_party:/repo/third_party:ro",
+        "-v",
+        f"{ROOT}/bench:/repo/bench:ro",
+        "-v",
+        f"{ROOT}/build:/repo/build:{'rw' if writable_build else 'ro'}",
+    ]
     if job_dir:
         cmd += ["-v", f"{job_dir}:/job:rw"]
     cmd += [IMAGE, "python3", "/repo/bench/sandbox/job.py", stage]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
 
 
-def build(job):
-    if job.meta.get("build_ok"):
+def build(job: TrialBase) -> bool:
+    if job.snapshot_meta().get("build_ok"):
         return True
     job.state = "building"
     r = sandbox(job.dir, "build", timeout=420)
     res = read_json(job.path("build.json"))
     if res is None:
         raise InfraError(f"sandbox failed: {r.stderr[-300:]}")
-    log = open(job.path("build.log"), errors="replace").read()
-    job.meta.update({"build_ok": res["ok"], "build_seconds": res["seconds"], "wasm_bytes": res.get("bytes"),
-                     "build_errors": log.count("error:"), "build_warnings": log.count("warning:")})
+    with open(job.path("build.log"), encoding="utf-8", errors="replace") as f:
+        log = f.read()
+    job.update_meta(
+        {
+            "build_ok": res["ok"],
+            "build_seconds": res["seconds"],
+            "wasm_bytes": res.get("bytes"),
+            "build_errors": log.count("error:"),
+            "build_warnings": log.count("warning:"),
+        }
+    )
     if not res["ok"]:
         first = (re.findall(r".*error:.*", log) or [res.get("error") or log[-300:]])[0]
-        job.meta.update({"stage": "build", "error": first[:300]})
-    return res["ok"]
+        job.update_meta({"stage": "build", "error": first[:300]})
+    return bool(res["ok"])
 
 
-def run_app(job):
-    if job.meta.get("run_ok") is not None:
-        return job.meta["run_ok"]
+def run_app(job: TrialBase) -> bool:
+    meta = job.snapshot_meta()
+    if meta.get("run_ok") is not None:
+        return bool(meta["run_ok"])
     job.state = "running"
     r = sandbox(job.dir, "run", timeout=180)
     res = read_json(job.path("run.json"))
@@ -388,135 +747,224 @@ def run_app(job):
     if res.get("stage") == "harness":
         raise InfraError(res.get("error"))
     img = res.get("image") or {}
-    job.meta.update({"run_ok": res["ok"], "startup_seconds": res.get("startup_seconds"),
-                     "fps_software": res.get("fps_software"), "console_errors": res.get("console_errors"),
-                     "validation_errors": res.get("validation_errors"), "shader_errors": res.get("shader_errors"),
-                     "change_without_input": img.get("change_without_input"),
-                     "change_with_input": img.get("change_with_input")})
+    job.update_meta(
+        {
+            "run_ok": res["ok"],
+            "startup_seconds": res.get("startup_seconds"),
+            "fps_software": res.get("fps_software"),
+            "console_errors": res.get("console_errors"),
+            "validation_errors": res.get("validation_errors"),
+            "shader_errors": res.get("shader_errors"),
+            "change_without_input": img.get("change_without_input"),
+            "change_with_input": img.get("change_with_input"),
+        }
+    )
     if not res["ok"]:
-        job.meta.update({"stage": res.get("stage", "run"), "error": res.get("error")})
-    return res["ok"]
+        job.update_meta({"stage": res.get("stage", "run"), "error": res.get("error")})
+    return bool(res["ok"])
 
 
 # ---------------------------------------------------------------- repair
 
-class Round:
+
+class Round(TrialBase):
     """One repair round of a job, in the job's folder as rN/. It has the same
     interface as Job, so generate(), build() and run_app() work on it."""
 
-    def __init__(self, job, n):
+    def __init__(self, job: Job, n: int):
         self.parent, self.n = job, n
         self.model, self.provider, self.trial, self.slug = job.model, job.provider, job.trial, job.slug
-        self.dir = os.path.join(job.dir, f"r{n}")
-        os.makedirs(self.dir, exist_ok=True)
-        self.meta_path = os.path.join(self.dir, "meta.json")
-        self.meta = read_json(self.meta_path, {}) or {}
-        self.meta.update({"round": n, "effort": job.meta.get("effort")})
+        self._init_trial_store(
+            os.path.join(job.dir, f"r{n}"),
+            {"round": n, "effort": job.snapshot_meta().get("effort")},
+        )
 
-    state = property(lambda self: self.parent.state,
-                     lambda self, v: setattr(self.parent, "state", f"r{self.n} {v}"))
-    progress = property(lambda self: self.parent.progress,
-                        lambda self, v: setattr(self.parent, "progress", v))
-    save = Job.save
-    path = Job.path
+    @property
+    def state(self) -> str:
+        return self.parent.state
 
+    @state.setter
+    def state(self, v: str) -> None:
+        self.parent.state = f"r{self.n} {v}"
 
-NO_CODE = ("Your reply did not contain the program. Reply with the complete `main.cpp` in one "
-           "```cpp code block. The code must be in your reply itself, not only in your reasoning.")
-BUILD_FAILED = ("Your `main.cpp` did not build. These are the compiler messages:\n\n```\n{log}\n```\n\n"
-                "Fix every error and reply with the complete corrected `main.cpp` in one ```cpp code block.")
-RUN_FAILED = ("Your `main.cpp` built, but failed the browser test described in the task: {error}\n\n"
-              "Browser console output (the last lines):\n\n```\n{console}\n```\n\n"
-              "Fix the problem and reply with the complete corrected `main.cpp` in one ```cpp code block.")
-SAME_ERROR_LIMIT = 3    # the same failure this many times in one job -> stuck
+    @property
+    def progress(self) -> int:
+        return self.parent.progress
+
+    @progress.setter
+    def progress(self, v: int) -> None:
+        self.parent.progress = v
 
 
-def feedback(sub):
+NO_CODE = (
+    "Your reply did not contain the program. Reply with the complete `main.cpp` in one "
+    "```cpp code block. The code must be in your reply itself, not only in your reasoning."
+)
+BUILD_FAILED = (
+    "Your `main.cpp` did not build. These are the compiler messages:\n\n```\n{log}\n```\n\n"
+    "Fix every error and reply with the complete corrected `main.cpp` in one ```cpp code block."
+)
+RUN_FAILED = (
+    "Your `main.cpp` built, but failed the browser test described in the task: {error}\n\n"
+    "Browser console output (the last lines):\n\n```\n{console}\n```\n\n"
+    "Fix the problem and reply with the complete corrected `main.cpp` in one ```cpp code block."
+)
+SAME_ERROR_LIMIT = 3  # the same failure this many times in one job -> stuck
+
+
+def feedback(sub: TrialBase) -> str:
     """What the model is told about its failed attempt: the real errors, nothing else."""
-    stage = sub.meta.get("stage")
+    meta = sub.snapshot_meta()
+    stage = meta.get("stage")
     if stage == "generate" or not os.path.exists(sub.path("main.cpp")):
         return NO_CODE
     if stage == "build":
-        log = open(sub.path("build.log"), errors="replace").read()
-        lines = [l for l in log.splitlines() if l.strip() and not l.startswith("em++: error: '/")]
+        with open(sub.path("build.log"), encoding="utf-8", errors="replace") as f:
+            log = f.read()
+        lines = [line for line in log.splitlines() if line.strip() and not line.startswith("em++: error: '/")]
         return BUILD_FAILED.format(log="\n".join(lines[:150])[:15000])
-    console = open(sub.path("run.log"), errors="replace").read().splitlines() if os.path.exists(sub.path("run.log")) else []
-    return RUN_FAILED.format(error=sub.meta.get("error") or "unknown", console="\n".join(console[-80:])[-8000:] or "(empty)")
+    if os.path.exists(sub.path("run.log")):
+        with open(sub.path("run.log"), encoding="utf-8", errors="replace") as f:
+            console = f.read().splitlines()
+    else:
+        console = []
+    return RUN_FAILED.format(
+        error=meta.get("error") or "unknown",
+        console="\n".join(console[-80:])[-8000:] or "(empty)",
+    )
 
 
-def error_key(meta):
+def error_key(meta: dict) -> str:
     e = re.sub(r"\d+", "#", meta.get("error") or "")
     return f"{meta.get('stage')}: {e[:160]}"
 
 
-VIEW_KEYS = ("lines", "build_ok", "build_seconds", "wasm_bytes", "run_ok", "startup_seconds", "fps_software",
-             "console_errors", "validation_errors", "shader_errors", "change_without_input", "change_with_input")
+VIEW_KEYS = (
+    "lines",
+    "build_ok",
+    "build_seconds",
+    "wasm_bytes",
+    "run_ok",
+    "startup_seconds",
+    "fps_software",
+    "console_errors",
+    "validation_errors",
+    "shader_errors",
+    "change_without_input",
+    "change_with_input",
+)
 
 
-def repair(job, prompt, run_dir):
+def repair(job: Job, prompt: str, run_dir: str) -> str:
     """Show the model its errors until the program works or it is stuck.
     Returns "ok" or "failed"; raises InfraError to be resumed on the next pass."""
-    first = job.meta.setdefault("first_try", {k: job.meta.get(k) for k in
-                                ("stage", "error", "cost", "gen_seconds", "lines", "build_ok", "run_ok")})
-    seen, codes, rounds = {}, set(), []
-    prev = job
+    snapshot = job.snapshot_meta()
+    first = snapshot.get("first_try")
+    if first is None:
+        first = {k: snapshot.get(k) for k in ("stage", "error", "cost", "gen_seconds", "lines", "build_ok", "run_ok")}
+        job.update_meta({"first_try": first})
+    seen: dict[str, int] = {}
+    codes: set[str] = set()
+    rounds: list[dict] = []
+    prev: TrialBase = job
     if os.path.exists(job.path("main.cpp")):
-        codes.add(open(job.path("main.cpp")).read())
+        with open(job.path("main.cpp"), encoding="utf-8") as f:
+            codes.add(f.read())
     seen[error_key(first)] = 1
     n = 0
     while True:
         n += 1
         r = Round(job, n)
-        if r.meta.get("status") not in ("ok", "failed"):
-            answer = open(prev.path("response.md"), errors="replace").read() if os.path.exists(prev.path("response.md")) else ""
-            messages = [{"role": "user", "content": prompt},
-                        {"role": "assistant", "content": answer.strip() or "(empty reply)"},
-                        {"role": "user", "content": feedback(prev)}]
+        r_meta = r.snapshot_meta()
+        if r_meta.get("status") not in ("ok", "failed"):
+            if os.path.exists(prev.path("response.md")):
+                with open(prev.path("response.md"), encoding="utf-8", errors="replace") as f:
+                    answer = f.read()
+            else:
+                answer = ""
+            messages = [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": answer.strip() or "(empty reply)"},
+                {"role": "user", "content": feedback(prev)},
+            ]
             g = generate(r, prompt, messages)
             if g == "infra-error":
                 r.save()
-                raise InfraError(f"repair round {n}: {r.meta.get('error')}")
+                raise InfraError(f"repair round {n}: {r.snapshot_meta().get('error')}")
             ok = False
             if g == "ok":
-                code = open(r.path("main.cpp")).read()
+                with open(r.path("main.cpp"), encoding="utf-8") as f:
+                    code = f.read()
                 if code in codes:
-                    r.meta.update({"stage": "repair", "error": "sent back code identical to an earlier attempt"})
+                    r.update_meta({"stage": "repair", "error": "sent back code identical to an earlier attempt"})
                 else:
                     ok = build(r) and run_app(r)
-            r.meta["status"] = "ok" if ok else "failed"
+            r.update_meta({"status": "ok" if ok else "failed"})
             r.save()
+            r_meta = r.snapshot_meta()
         if os.path.exists(r.path("main.cpp")):
-            codes.add(open(r.path("main.cpp")).read())
-        rounds.append({"round": n, "status": r.meta["status"], "stage": r.meta.get("stage"), "error": r.meta.get("error"),
-                       "cost": r.meta.get("cost") or 0, "gen_seconds": r.meta.get("gen_seconds") or 0,
-                       "lines": r.meta.get("lines")})
-        job.meta.update({"rounds": rounds, "repair_rounds": n,
-                         "cost": (first.get("cost") or 0) + sum(x["cost"] for x in rounds),
-                         "gen_seconds": round((first.get("gen_seconds") or 0) + sum(x["gen_seconds"] for x in rounds), 1)})
+            with open(r.path("main.cpp"), encoding="utf-8") as f:
+                codes.add(f.read())
+        rounds.append(
+            {
+                "round": n,
+                "status": r_meta["status"],
+                "stage": r_meta.get("stage"),
+                "error": r_meta.get("error"),
+                "cost": r_meta.get("cost") or 0,
+                "gen_seconds": r_meta.get("gen_seconds") or 0,
+                "lines": r_meta.get("lines"),
+            }
+        )
+        job.update_meta(
+            {
+                "rounds": rounds,
+                "repair_rounds": n,
+                "cost": (first.get("cost") or 0) + sum(x["cost"] for x in rounds),
+                "gen_seconds": round((first.get("gen_seconds") or 0) + sum(x["gen_seconds"] for x in rounds), 1),
+            }
+        )
         job.save()
-        if r.meta["status"] == "ok":
-            job.meta.update({k: r.meta.get(k) for k in VIEW_KEYS})
-            job.meta.update({"view_dir": os.path.relpath(r.dir, run_dir), "fixed_in": n, "stage": None, "error": None})
+        if r_meta["status"] == "ok":
+            updates = {k: r_meta.get(k) for k in VIEW_KEYS}
+            updates.update(
+                {
+                    "view_dir": os.path.relpath(r.dir, run_dir),
+                    "fixed_in": n,
+                    "stage": None,
+                    "error": None,
+                }
+            )
+            job.update_meta(updates)
             return "ok"
-        k = error_key(r.meta)
+        k = error_key(r_meta)
         seen[k] = seen.get(k, 0) + 1
-        if r.meta.get("stage") == "repair" or seen[k] >= SAME_ERROR_LIMIT:
-            why = r.meta["error"] if r.meta.get("stage") == "repair" else f"the same failure {seen[k]} times"
-            job.meta.update({"repair_stop": f"stuck after {n} rounds: {why}", "stage": r.meta.get("stage"),
-                             "error": r.meta.get("error")})
+        if r_meta.get("stage") == "repair" or seen[k] >= SAME_ERROR_LIMIT:
+            why = r_meta["error"] if r_meta.get("stage") == "repair" else f"the same failure {seen[k]} times"
+            job.update_meta(
+                {
+                    "repair_stop": f"stuck after {n} rounds: {why}",
+                    "stage": r_meta.get("stage"),
+                    "error": r_meta.get("error"),
+                }
+            )
             return "failed"
         prev = r
 
 
 # ---------------------------------------------------------------- status
 
+
 class Status:
     """Live table on stdout plus OSC 7501 reports for Rex."""
 
-    def __init__(self, jobs):
-        self.jobs, self.lock, self.tty = jobs, threading.Lock(), sys.stdout.isatty()
+    def __init__(self, jobs: list[Job], run_id: str = ""):
+        self.jobs = jobs
+        self.run_id = run_id
+        self.lock = threading.Lock()
+        self.tty = sys.stdout.isatty()
 
-    def osc(self, **kv):
+    def osc(self, **kv: object) -> None:
         if not self.tty:
             return
         parts = []
@@ -529,71 +977,104 @@ class Status:
         sys.stdout.write("\033]7501;" + ":".join(parts) + "\033\\")
         sys.stdout.flush()
 
-    def render(self, spent, final=False):
+    def render(self, spent: float, final: bool = False) -> None:
         with self.lock:
-            st = [j.meta.get("status") for j in self.jobs]
+            st = [j.snapshot_meta().get("status") for j in self.jobs]
             settled = sum(1 for s in st if s in ("ok", "failed") or (s or "").endswith("-done"))
             total = len(self.jobs)
             pct = int(100 * settled / max(total, 1))
-            summary = (f"{settled}/{total} settled, {st.count('ok')} ok, {st.count('failed')} failed, "
-                       f"{st.count('infra-error')} infra, ${spent:.2f}")
+            summary = (
+                f"{settled}/{total} settled, {st.count('ok')} ok, {st.count('failed')} failed, "
+                f"{st.count('infra-error')} infra, ${spent:.2f}"
+            )
             if final:
                 self.osc(state="done", app="fluid-bench", title="fluid-sim-bench", msg=summary)
             else:
-                self.osc(state="working", app="fluid-bench", title="fluid-sim-bench", progress=pct, msg=summary)
+                self.osc(
+                    state="working",
+                    app="fluid-bench",
+                    title="fluid-sim-bench",
+                    progress=pct,
+                    msg=summary,
+                )
             if self.tty:
                 sys.stdout.write("\033[H\033[2J")
-            print(f"fluid-sim-bench  run {RUN}  {summary}  ({pct}%)\n")
-            by_model = {}
+            print(f"fluid-sim-bench  run {self.run_id}  {summary}  ({pct}%)\n")
+            by_model: dict[str, list[Job]] = {}
             for j in self.jobs:
                 by_model.setdefault(j.slug, []).append(j)
             for slug, js in by_model.items():
-                cells = "  ".join(f"t{j.trial}:" + (f"gen {j.progress // 1000}k" if j.state == "generating"
-                                                     else j.state)[:11].ljust(11) for j in js)
-                cost = sum(j.meta.get("cost") or 0 for j in js)
+                cells = "  ".join(
+                    f"t{j.trial}:"
+                    + (f"gen {j.progress // 1000}k" if j.state == "generating" else j.state)[:11].ljust(11)
+                    for j in js
+                )
+                cost = sum(j.snapshot_meta().get("cost") or 0 for j in js)
                 print(f"  {slug:<28} {cells}  ${cost:.3f}")
             sys.stdout.flush()
 
 
 # ---------------------------------------------------------------- main
 
-def git_commit():
-    r = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
-    dirty = subprocess.run(["git", "-C", ROOT, "status", "--porcelain", "bench", "third_party"],
-                           capture_output=True, text=True).stdout.strip()
+
+def git_commit() -> str:
+    r = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=False)
+    dirty = subprocess.run(
+        ["git", "-C", ROOT, "status", "--porcelain", "bench", "third_party"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
     return r.stdout.strip() + ("+dirty" if dirty else "")
 
 
-def write_manifest(run_dir, cfg, models, prompt, args):
-    image = subprocess.run(["docker", "image", "inspect", IMAGE, "--format", "{{.Id}}"],
-                           capture_output=True, text=True).stdout.strip()
+def write_manifest(run_dir: str, _cfg: dict, models: list[dict], prompt: str, args: argparse.Namespace) -> None:
+    image = subprocess.run(
+        ["docker", "image", "inspect", IMAGE, "--format", "{{.Id}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
     path = os.path.join(run_dir, "manifest.json")
     man = read_json(path, {}) or {}
-    man.setdefault("sessions", []).append({
-        "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
-        "commit": git_commit(), "rules_sha256": sha256(os.path.join(BENCH, "RULES.md")),
-        "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()[:16],
-        "sandbox_image": image[:19], "trials": args.trials, "budget_usd": args.budget,
-        "models": models})
+    man.setdefault("sessions", []).append(
+        {
+            "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "commit": git_commit(),
+            "rules_sha256": sha256(os.path.join(BENCH, "RULES.md")),
+            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()[:16],
+            "sandbox_image": image[:19],
+            "trials": args.trials,
+            "budget_usd": args.budget,
+            "models": models,
+        }
+    )
     write_json(path, man)
 
 
-def write_index(run_dir, jobs, prompt):
-    entries = [dict(j.meta, dir=os.path.relpath(j.dir, run_dir)) for j in jobs]
-    mine = {e["dir"] for e in entries}           # keep entries of models this pass did not select
-    old = read_json(os.path.join(run_dir, "index.json"), {}) or {}
-    entries += [e for e in old.get("entries", []) if e.get("dir") not in mine]
-    write_json(os.path.join(run_dir, "index.json"),
-               {"run": RUN, "updated": datetime.datetime.now().isoformat(timespec="seconds"),
-                "prompt": prompt, "entries": entries})
-    runs_path = os.path.join(os.path.dirname(run_dir), "runs.json")
-    runs = read_json(runs_path, []) or []
-    if RUN not in runs:
-        write_json(runs_path, sorted(runs + [RUN], reverse=True))
+def write_index(run_dir: str, jobs: list[Job], prompt: str, run_id: str | None = None) -> None:
+    rid = run_id or os.path.basename(os.path.abspath(run_dir))
+    with _INDEX_LOCK:
+        entries = [dict(j.snapshot_meta(), dir=os.path.relpath(j.dir, run_dir)) for j in jobs]
+        mine = {e["dir"] for e in entries}  # keep entries of models this pass did not select
+        old = read_json(os.path.join(run_dir, "index.json"), {}) or {}
+        entries += [e for e in old.get("entries", []) if e.get("dir") not in mine]
+        write_json(
+            os.path.join(run_dir, "index.json"),
+            {
+                "run": rid,
+                "updated": datetime.datetime.now().isoformat(timespec="seconds"),
+                "prompt": prompt,
+                "entries": entries,
+            },
+        )
+        runs_path = os.path.join(os.path.dirname(run_dir), "runs.json")
+        runs = read_json(runs_path, []) or []
+        if rid not in runs:
+            write_json(runs_path, sorted(runs + [rid], reverse=True))
 
 
-def main():
-    global RUN
+def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", default=datetime.date.today().isoformat())
     ap.add_argument("--trials", type=int, default=3)
@@ -601,45 +1082,54 @@ def main():
     ap.add_argument("--budget", type=float, default=None, help="optional USD cap; no new API job starts past it")
     ap.add_argument("--no-repair", action="store_true", help="first attempts only, no repair rounds")
     a = ap.parse_args()
-    RUN = a.run
+    run_id = a.run
 
     load_keys()
-    cfg = json.load(open(os.path.join(BENCH, "models.json")))
+    with open(os.path.join(BENCH, "models.json"), encoding="utf-8") as f:
+        cfg = json.load(f)
     prompt = build_prompt()
-    run_dir = os.path.join(ROOT, "results", RUN)
+    run_dir = os.path.join(ROOT, "results", run_id)
     os.makedirs(run_dir, exist_ok=True)
-    open(os.path.join(run_dir, "prompt.md"), "w").write(prompt)
+    with open(os.path.join(run_dir, "prompt.md"), "w", encoding="utf-8") as f:
+        f.write(prompt)
 
     only = [s for s in a.only.split(",") if s]
     models = [m for m in cfg["models"] if not only or any(s in m["slug"] for s in only)]
     write_manifest(run_dir, cfg, models, prompt, a)
     jobs = [Job(m, cfg["providers"][m["provider"]], t, run_dir) for m in models for t in range(1, a.trials + 1)]
     for j in jobs:
-        s = j.meta.get("status")
-        if s in ("ok", "failed") and j.meta.get("first_try_ok") is None:   # from before repair rounds existed
-            j.meta["first_try_ok"] = s == "ok"
-        if s == "ok" or (s == "failed" and (j.meta.get("repair_stop") or a.no_repair)):
+        meta = j.snapshot_meta()
+        s = meta.get("status")
+        if s in ("ok", "failed") and meta.get("first_try_ok") is None:  # from before repair rounds existed
+            j.update_meta({"first_try_ok": s == "ok"})
+        if s == "ok" or (s == "failed" and (meta.get("repair_stop") or a.no_repair)):
             j.state = s
-    status = Status(jobs)
+    status = Status(jobs, run_id)
     spent_lock = threading.Lock()
-    spent = lambda: sum(j.meta.get("cost") or 0 for j in jobs)
+
+    def spent() -> float:
+        return sum(j.snapshot_meta().get("cost") or 0 for j in jobs)
 
     os.makedirs(os.path.join(ROOT, "build"), exist_ok=True)
     r = sandbox(None, "sdk", timeout=900, writable_build=True)
     if r.returncode != 0:
         sys.exit(f"building the SDK in the sandbox failed:\n{r.stdout[-2000:]}{r.stderr[-2000:]}")
 
-    def finish(job, status_value, state=None):
-        job.meta["status"] = status_value
-        job.meta["finished_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    def finish(job: Job, status_value: str, state: str | None = None) -> None:
+        job.update_meta(
+            {
+                "status": status_value,
+                "finished_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            }
+        )
         job.state = state or status_value
         job.save()
 
-    def run_one(job):
+    def run_one(job: Job) -> None:
         if job.state in ("ok", "failed"):
             return
         try:
-            if job.meta.get("first_try_ok") is None:            # the first attempt, exactly as specified
+            if job.snapshot_meta().get("first_try_ok") is None:  # the first attempt, exactly as specified
                 if job.provider["kind"] == "openai" and not os.path.exists(job.path("main.cpp")):
                     with spent_lock:
                         if a.budget is not None and spent() >= a.budget:
@@ -648,7 +1138,7 @@ def main():
                 if g == "infra-error":
                     return finish(job, g)
                 ok = g == "ok" and build(job) and run_app(job)
-                job.meta["first_try_ok"] = ok
+                job.update_meta({"first_try_ok": ok})
                 job.save()
                 if ok:
                     return finish(job, "ok")
@@ -659,33 +1149,38 @@ def main():
                     return finish(job, "budget-skip")
             finish(job, repair(job, prompt, run_dir))
         except InfraError as e:
-            job.meta.update({"error": str(e)[:300]})
+            job.update_meta({"error": str(e)[:300]})
             finish(job, "infra-error")
-        except Exception:
-            job.meta.update({"error": traceback.format_exc()[-500:]})
+        except JOB_ERRORS:
+            job.update_meta({"error": traceback.format_exc()[-500:]})
             finish(job, "infra-error")
 
     pools = {name: cf.ThreadPoolExecutor(p.get("concurrency", 4)) for name, p in cfg["providers"].items()}
     futures = [pools[j.model["provider"]].submit(run_one, j) for j in jobs]  # local jobs stay grouped by model
 
     stop = threading.Event()
-    def ticker():
+
+    def ticker() -> None:
         while not stop.is_set():
             status.render(spent())
-            write_index(run_dir, jobs, prompt)
+            write_index(run_dir, jobs, prompt, run_id)
             stop.wait(3)
-    threading.Thread(target=ticker, daemon=True).start()
 
-    def on_int(*_):
+    ticker_thread = threading.Thread(target=ticker, daemon=True)
+    ticker_thread.start()
+
+    def on_int(*_args: object) -> None:
         status.osc(state="idle", app="fluid-bench", title="fluid-sim-bench")
         os._exit(130)
+
     signal.signal(signal.SIGINT, on_int)
 
     cf.wait(futures)
     for p in pools.values():
         p.shutdown(wait=True)
     stop.set()
-    write_index(run_dir, jobs, prompt)
+    ticker_thread.join(timeout=5)
+    write_index(run_dir, jobs, prompt, run_id)
     status.render(spent(), final=True)
 
 
